@@ -1157,9 +1157,15 @@ export async function POST(req: Request) {
     // Checked before any body parsing or LLM call — a blocked request must cost nothing.
     const rateLimit = await checkRateLimit(callerIp(req));
     if (rateLimit.limited) {
+      // The per-person limit keeps its exact wording: the client offers the email unlock on it.
+      // App-wide budget stops get different wording, since an unlock cannot help there.
+      const error = rateLimit.reason === "ip"
+        ? "You've reached today's free limit. Please try again tomorrow."
+        : "F.U.N is at capacity right now. We keep every pick full quality, so we pause instead of cutting corners. Please try again tomorrow.";
+      if (rateLimit.reason !== "ip") console.warn(`[FUN budget] ${rateLimit.reason} reached; new picks paused`);
       return NextResponse.json(
-        { error: "You've reached today's free limit. Please try again tomorrow." },
-        { status: 429, headers: { "Retry-After": String(rateLimit.retryAfterSeconds) } },
+        { error },
+        { status: rateLimit.reason === "ip" ? 429 : 503, headers: { "Retry-After": String(rateLimit.retryAfterSeconds) } },
       );
     }
 

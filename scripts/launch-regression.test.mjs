@@ -711,3 +711,46 @@ test("full or disabled device memory does not discard a generated result", () =>
   lifecycle.clearActiveRecommendation();
   assert.equal(lifecycle.ownsRecommendationRequest("qa-full", "unknown"), false);
 });
+
+test("cost metering is exact to the micro-dollar and errs high on unknown models", () => {
+  const { costMicroUsd, priceFor } = harness().load("src/lib/llm-pricing.ts");
+  // gpt-6-luna: 1,000 input of which 200 cached, 600 output -> 800*0.10 + 200*0.01 + 600*0.50 = 382 micro-USD.
+  assert.equal(costMicroUsd("gpt-6-luna", 1000, 200, 600), 382);
+  assert.equal(costMicroUsd("gpt-6-luna-2026-10-01", 1000, 200, 600), 382, "dated snapshots use the base price");
+  assert.equal(priceFor("gpt-6-luna-2026-10-01").key, "gpt-6-luna");
+  // 1M luna output tokens is exactly $0.50.
+  assert.equal(costMicroUsd("gpt-6-luna", 0, 0, 1_000_000), 500_000);
+  assert.equal(priceFor("mystery-model").known, false);
+  assert.ok(costMicroUsd("mystery-model", 1000, 0, 1000) > costMicroUsd("claude-sonnet-4-6", 1000, 0, 999));
+});
+
+test("every metered call adds the same micro-dollars to the day, month and per-model totals", async () => {
+  const sent = [];
+  const h = harness({ env: redisEnv, fetch: async (url, options) => { sent.push(JSON.parse(options.body)); return new Response("[]"); } });
+  h.load("src/lib/spend-meter.ts").recordLlmUsage({ provider: "openai", model: "gpt-6-luna", purpose: "recommend", inputTokens: 1000, cachedTokens: 200, outputTokens: 600 });
+  assert.equal(sent.length, 0, "metering waits until after the response");
+  for (const callback of h.after) await callback();
+  const commands = sent[0];
+  const incr = commands.filter(([cmd]) => cmd === "INCRBY");
+  assert.deepEqual(incr.map(([, , value]) => value), [382, 382]);
+  assert.ok(incr[0][1].startsWith("fun:spend:day:") && incr[1][1].startsWith("fun:spend:month:"));
+  assert.ok(commands.some(([cmd, , field, value]) => cmd === "HINCRBY" && field === "openai:gpt-6-luna:recommend:microUsd" && value === 382));
+});
+
+test("budget ceilings pause new picks at the limit, never below it, and keep the unlock wording for per-person limits", async () => {
+  const run = async (daySpend, monthSpend, ipCount = 1, env = {}) => {
+    const h = harness({
+      env: { NODE_ENV: "production", ...redisEnv, ...env },
+      fetch: async () => new Response(JSON.stringify([{ result: null }, { result: ipCount }, { result: 1 }, { result: daySpend }, { result: monthSpend }])),
+    });
+    return h.load("src/lib/rate-limit.ts").checkRateLimit("192.0.2.1");
+  };
+  assert.equal((await run("1999999", "5000000")).limited, false, "just under the $2 daily default");
+  assert.equal((await run("2000000", "5000000")).reason, "daily-budget");
+  assert.equal((await run("0", "10000000")).reason, "monthly-budget");
+  assert.equal((await run("2500000", "0", 1, { FUN_DAILY_BUDGET_USD: "5" })).limited, false, "env raises the ceiling");
+  assert.equal((await run(null, null)).limited, false, "no spend recorded yet");
+  assert.equal((await run("0", "0", 51)).reason, "ip");
+  const retry = (await run("2000000", "0")).retryAfterSeconds;
+  assert.ok(retry >= 60 && retry <= 86400, "daily pause lasts until UTC midnight");
+});

@@ -1,4 +1,5 @@
 import { redisRestConfig } from "@/lib/redis-env";
+import { spendKeys } from "@/lib/spend-meter";
 
 // Cost/abuse safety net for the public /api/recommend endpoint — every request triggers a real
 // paid LLM call, so an unthrottled endpoint is a direct billing and availability risk. Framed as
@@ -18,7 +19,31 @@ const DAILY_LIMIT = 50;
 const DAILY_UNLOCK_LIMIT = 100;
 const DAILY_WINDOW_SECONDS = 86400;
 
-export type RateLimitResult = { limited: false } | { limited: true; retryAfterSeconds: number };
+// App-wide spend ceilings, checked against what src/lib/spend-meter.ts has metered (UTC day and
+// month). They stop new picks instead of degrading them: the model, prompts and token budgets are
+// never reduced to save money. Override per environment with FUN_DAILY_BUDGET_USD /
+// FUN_MONTHLY_BUDGET_USD; provider dashboard caps remain the hard backstop.
+const DEFAULT_DAILY_BUDGET_USD = 2;
+const DEFAULT_MONTHLY_BUDGET_USD = 10;
+
+function budgetMicroUsd(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Math.round((Number.isFinite(value) && value > 0 ? value : fallback) * 1_000_000);
+}
+
+function secondsUntilUtcMidnight(now = new Date()): number {
+  const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+  return Math.max(60, Math.ceil((next - now.getTime()) / 1000));
+}
+
+function secondsUntilUtcMonthEnd(now = new Date()): number {
+  const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+  return Math.max(60, Math.ceil((next - now.getTime()) / 1000));
+}
+
+export type RateLimitResult =
+  | { limited: false }
+  | { limited: true; reason: "ip" | "daily-budget" | "monthly-budget"; retryAfterSeconds: number };
 
 function credentials() {
   const config = redisRestConfig();
@@ -76,14 +101,22 @@ export async function checkRateLimit(ip: string): Promise<RateLimitResult> {
         ["GET", overrideKey(ip)],
         ["INCR", `fun:ratelimit:daily:${ip}`],
         ["EXPIRE", `fun:ratelimit:daily:${ip}`, DAILY_WINDOW_SECONDS, "NX"],
+        ["GET", spendKeys().day],
+        ["GET", spendKeys().month],
       ]),
       signal: AbortSignal.timeout(1500),
     });
     if (!response.ok) throw new Error(`Rate limit check failed (${response.status})`);
 
-    const [overrideResult, incrResult] = (await response.json()) as Array<{ result: string | number | null }>;
+    const [overrideResult, incrResult, , daySpend, monthSpend] = (await response.json()) as Array<{ result: string | number | null }>;
+    if (Number(monthSpend?.result ?? 0) >= budgetMicroUsd("FUN_MONTHLY_BUDGET_USD", DEFAULT_MONTHLY_BUDGET_USD)) {
+      return { limited: true, reason: "monthly-budget", retryAfterSeconds: secondsUntilUtcMonthEnd() };
+    }
+    if (Number(daySpend?.result ?? 0) >= budgetMicroUsd("FUN_DAILY_BUDGET_USD", DEFAULT_DAILY_BUDGET_USD)) {
+      return { limited: true, reason: "daily-budget", retryAfterSeconds: secondsUntilUtcMidnight() };
+    }
     const effectiveLimit = overrideResult.result ? DAILY_UNLOCK_LIMIT : DAILY_LIMIT;
-    if (Number(incrResult.result) > effectiveLimit) return { limited: true, retryAfterSeconds: DAILY_WINDOW_SECONDS };
+    if (Number(incrResult.result) > effectiveLimit) return { limited: true, reason: "ip", retryAfterSeconds: DAILY_WINDOW_SECONDS };
     return { limited: false };
   } catch {
     // Fail open: a Redis outage should never take down recommendations for real users.

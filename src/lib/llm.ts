@@ -1,4 +1,5 @@
 import { RawRecommendation } from "@/lib/types";
+import { recordLlmUsage } from "@/lib/spend-meter";
 import { extractJson, uniqueValues, withTimeout } from "@/lib/recommendation-utils";
 
 const ANTHROPIC_TIMEOUT_MS = 25000;
@@ -98,7 +99,12 @@ type AnthropicTextBlock = {
 type AnthropicResponse = {
   content?: AnthropicTextBlock[];
   stop_reason?: string;
-  usage?: { output_tokens?: number };
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+  };
 };
 
 type OpenAIResponse = {
@@ -170,7 +176,45 @@ type ChatCompletionsResponse = {
       content?: string;
     };
   }>;
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
 };
+
+// Metered as soon as a response body arrives, before any validation: the provider bills a
+// response we later reject just the same.
+function meterOpenAI(model: string, purpose: "recommend" | "intent", data: OpenAIResponse): void {
+  recordLlmUsage({
+    provider: "openai",
+    model,
+    purpose,
+    inputTokens: data.usage?.input_tokens ?? 0,
+    cachedTokens: data.usage?.input_tokens_details?.cached_tokens ?? 0,
+    outputTokens: data.usage?.output_tokens ?? 0,
+  });
+}
+
+function meterAnthropic(purpose: "recommend" | "intent", data: AnthropicResponse): void {
+  // Anthropic's input_tokens excludes cache reads/writes; normalize to "input includes cached".
+  const cached = data.usage?.cache_read_input_tokens ?? 0;
+  recordLlmUsage({
+    provider: "anthropic",
+    model: anthropicModel(),
+    purpose,
+    inputTokens: (data.usage?.input_tokens ?? 0) + cached + (data.usage?.cache_creation_input_tokens ?? 0),
+    cachedTokens: cached,
+    outputTokens: data.usage?.output_tokens ?? 0,
+  });
+}
+
+function meterGeneric(purpose: "recommend" | "intent", data: ChatCompletionsResponse): void {
+  recordLlmUsage({
+    provider: "generic",
+    model: process.env.LLM_MODEL ?? "generic",
+    purpose,
+    inputTokens: data.usage?.prompt_tokens ?? 0,
+    cachedTokens: 0,
+    outputTokens: data.usage?.completion_tokens ?? 0,
+  });
+}
 
 function parseRecommendationJson(text: string): RawRecommendation[] {
   const parsed = JSON.parse(extractJson(text)) as unknown;
@@ -238,6 +282,7 @@ export async function recommendWithGenericLLM(
 
   if (!response.ok) throw new Error(`Generic LLM (${model}) failed with ${response.status}`);
   const data = (await response.json()) as ChatCompletionsResponse;
+  meterGeneric("recommend", data);
   const text = data.choices?.[0]?.message?.content ?? "";
   return parseRecommendationJson(text);
 }
@@ -270,6 +315,7 @@ export async function interpretIntentWithGenericLLM(prompt: string): Promise<Rec
 
   if (!response.ok) throw new Error(`Generic intent LLM (${model}) failed with ${response.status}`);
   const data = (await response.json()) as ChatCompletionsResponse;
+  meterGeneric("intent", data);
   return parseJsonObject(data.choices?.[0]?.message?.content ?? "");
 }
 
@@ -312,6 +358,7 @@ export async function recommendWithAnthropic(
 
   if (!response.ok) throw new Error(`Anthropic failed with ${response.status}`);
   const data = (await response.json()) as AnthropicResponse;
+  meterAnthropic("recommend", data);
   // A cut-off answer is invalid JSON even under structured outputs; name the real cause.
   if (data.stop_reason === "max_tokens" || data.stop_reason === "refusal") {
     throw new Error(`Anthropic stopped early (${data.stop_reason}, ${data.usage?.output_tokens ?? "?"} output tokens)`);
@@ -346,6 +393,7 @@ export async function interpretIntentWithAnthropic(prompt: string): Promise<Reco
 
   if (!response.ok) throw new Error(`Anthropic intent failed with ${response.status}`);
   const data = (await response.json()) as AnthropicResponse;
+  meterAnthropic("intent", data);
   const text = anthropicText(data);
   return parseJsonObject(text);
 }
@@ -524,6 +572,7 @@ export async function recommendWithOpenAI(
 
       if (!response.ok) throw await openAIHttpError(response, model);
       const data = (await response.json()) as OpenAIResponse;
+      meterOpenAI(model, "recommend", data);
       logOpenAICacheUsage(`recommend:${model}`, data);
       const responseError = openAIResponseError(data, response.headers.get("x-request-id"));
       if (responseError) throw responseError;
@@ -575,6 +624,7 @@ export async function interpretIntentWithOpenAI(prompt: string): Promise<Record<
 
       if (!response.ok) throw await openAIHttpError(response, `intent ${model}`);
       const data = (await response.json()) as OpenAIResponse;
+      meterOpenAI(model, "intent", data);
       logOpenAICacheUsage(`intent:${model}`, data);
       const responseError = openAIResponseError(data, response.headers.get("x-request-id"));
       if (responseError) throw responseError;

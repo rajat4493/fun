@@ -15,7 +15,8 @@
     "test:gate": "sh scripts/with-node.sh node scripts/qa-gate.mjs",
     "test:launch": "sh scripts/with-node.sh node --test scripts/launch-regression.test.mjs",
     "latency:report": "sh scripts/with-node.sh node scripts/latency-report.mjs",
-    "diagnostics:summary": "sh scripts/with-node.sh node --env-file=.env.local scripts/diagnostics-summary.mjs"
+    "diagnostics:summary": "sh scripts/with-node.sh node --env-file=.env.local scripts/diagnostics-summary.mjs",
+    "cost:report": "sh scripts/with-node.sh node --env-file=.env.local scripts/cost-report.mjs"
   },
   "dependencies": {
     "lucide-react": "0.562.0",
