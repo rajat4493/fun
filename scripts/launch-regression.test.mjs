@@ -16,7 +16,7 @@ function harness({ env = {}, fetch, storage, local, warnings = [], mocks = {} } 
   const after = [];
   const context = vm.createContext({
     process: { env }, console: { log() {}, warn(...args) { warnings.push(args); }, error() {} },
-    Response, Request, URL, AbortSignal, AbortController, TextEncoder, TextDecoder, ReadableStream,
+    Response, Request, URL, URLSearchParams, AbortSignal, AbortController, TextEncoder, TextDecoder, ReadableStream,
     setTimeout, clearTimeout, sessionStorage: storage, localStorage: local, window: local ? {} : undefined,
     fetch: fetch ?? (() => { throw new Error("Unexpected network call in offline test"); }),
   });
@@ -753,4 +753,90 @@ test("budget ceilings pause new picks at the limit, never below it, and keep the
   assert.equal((await run("0", "0", 51)).reason, "ip");
   const retry = (await run("2000000", "0")).retryAfterSeconds;
   assert.ok(retry >= 60 && retry <= 86400, "daily pause lasts until UTC midnight");
+});
+
+// Retrieval-first prototype (FUN_RETRIEVAL_FIRST=1).
+const retrievalContract = { primary: "comfort", secondary: ["warm"], hardAvoids: ["horror"], softAvoids: [], format: "film", language: "any", situation: [], intensity: "safe", emotionalGoal: "Feel better", confidence: .9, ambiguity: "", negativeReferences: [], discoveryPreference: "standard", source: "llm" };
+const pool = Array.from({ length: 8 }, (_, i) => ({ id: 100 + i, title: `Pooled Film ${i + 1}`, original_title: `Pooled Film ${i + 1}`, release_date: `201${i}-05-01`, genre_ids: [35, 10751], original_language: "en", vote_average: 7.5, vote_count: 900, overview: "A warm comedy.", poster_path: `/p${i}.jpg` }));
+
+test("discover queries carry region, services, format, language and avoided genres", () => {
+  const h = harness();
+  const { discoverQueries } = h.load("src/lib/candidate-retrieval.ts");
+  const queries = discoverQueries({ mode: "choose", platformFilter: "mine", languagePreferences: ["Hindi"], avoids: ["horror"] }, { ...retrievalContract, language: "hindi" }, "IN", [8, 119]);
+  assert.ok(queries.length >= 1 && queries.every(q => q.mediaType === "movie"), "film request queries movies only");
+  const p = new URL(`https://x${queries[0].path}`).searchParams;
+  assert.equal(p.get("watch_region"), "IN");
+  assert.equal(p.get("with_watch_providers"), "8|119");
+  assert.equal(p.get("with_watch_monetization_types"), "flatrate|free|ads");
+  assert.equal(p.get("with_original_language"), "hi");
+  assert.equal(p.get("with_genres"), "35|10751|16|10402");
+  assert.ok(p.get("without_genres").split(",").includes("27"));
+  const any = discoverQueries({ mode: "self" }, { ...retrievalContract, format: "any", primary: "unknown" }, "GB", []);
+  assert.deepEqual([...new Set(any.map(q => q.mediaType))].sort(), ["movie", "tv"]);
+  assert.ok(any.every(q => !q.path.includes("with_genres=") && !q.path.includes("with_watch_providers")));
+});
+
+test("pool binding drops invented titles and corrects title, year and format from TMDB", () => {
+  const { bindToCandidates } = harness().load("src/lib/candidate-retrieval.ts");
+  const candidates = [{ id: 1, mediaType: "tv", title: "Kohrra", year: "2023", genreIds: [80], posterPath: null, overview: "", voteAverage: 8, voteCount: 50 }];
+  const { bound, rejected } = bindToCandidates([{ ...raw, title: "kohrra", year: "2024", format: "Film" }, { ...raw, title: "Made Up Show", year: "2023" }], candidates);
+  assert.equal(bound.length, 1);
+  assert.equal(bound[0].pick.title, "Kohrra");
+  assert.equal(bound[0].pick.year, "2023");
+  assert.equal(bound[0].pick.format, "Series");
+  assert.deepEqual(clone(rejected), [{ title: "Made Up Show", reasons: ["retrieval: title not in verified candidate pool"] }]);
+});
+
+test("retrieval-first serves only pooled titles, skips title search, and filters exclusions before the model sees them", async () => {
+  const urls = [];
+  let prompt = "";
+  const h = harness({ env: { FUN_RETRIEVAL_FIRST: "1", OPENAI_API_KEY: "fixture", TMDB_API_KEY: "fixture" },
+    mocks: { "@/lib/llm": {
+      interpretIntentWithOpenAI: async () => retrievalContract,
+      recommendWithOpenAI: async (p) => { prompt = p; return [{ ...raw, title: "Invented Masterpiece", year: "2021" }, { ...raw, title: "Pooled Film 3", year: "2012", contentCategory: ["comedy", "comfort"], emotionalEffect: ["warm", "funny"] }]; },
+    } },
+    fetch: async url => {
+      const u = new URL(url); urls.push(u.pathname);
+      if (u.pathname.startsWith("/3/watch/providers/")) return json({ results: [{ provider_id: 8, provider_name: "Netflix" }, { provider_id: 337, provider_name: "Disney Plus" }] });
+      if (u.pathname.startsWith("/3/discover/")) return json({ results: pool });
+      if (u.pathname === "/3/movie/102/watch/providers") return json({ results: { GB: { flatrate: [{ provider_id: 8, provider_name: "Netflix" }] } } });
+      throw new Error(`Unexpected network call ${url}`);
+    },
+  });
+  const response = await h.load("src/app/api/recommend/route.ts").POST(new Request("http://test.invalid", { method: "POST", body: JSON.stringify({ mode: "self", selfText: "something warm and funny", country: "United Kingdom", platforms: ["Netflix"], platformFilter: "mine", recommendationCount: 1, responseDetail: "core", excludedTitles: ["Pooled Film 1"] }) }));
+  const result = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(result));
+  assert.equal(result.title, "Pooled Film 3");
+  assert.equal(result.whereToWatch.status, "verified");
+  assert.equal(result._trust.displayState, "verified");
+  assert.equal(result._trust.diagnostics.retrieval.used, true);
+  assert.ok(result._trust.diagnostics.retrieval.candidateCount >= 7);
+  assert.ok(result._trust.rejections.some(r => r.title === "Invented Masterpiece"));
+  assert.ok(!prompt.includes("Pooled Film 1 ("), "excluded titles never reach the model");
+  assert.ok(prompt.includes("Pooled Film 3 (2012)"));
+  assert.ok(!urls.some(p => p.includes("/search/")), "known TMDB id skips title search");
+});
+
+test("retrieval-first falls back to the legacy pipeline on a thin pool without classifying intent twice", async () => {
+  let intentCalls = 0;
+  const h = harness({ env: { FUN_RETRIEVAL_FIRST: "1", OPENAI_API_KEY: "fixture", TMDB_API_KEY: "fixture" },
+    mocks: { "@/lib/llm": {
+      interpretIntentWithOpenAI: async () => { intentCalls++; return retrievalContract; },
+      recommendWithOpenAI: async () => [{ ...raw, title: "Legacy Pick", contentCategory: ["comedy", "comfort"], emotionalEffect: ["warm", "funny"] }],
+    } },
+    fetch: async url => {
+      const u = new URL(url);
+      if (u.pathname.startsWith("/3/discover/")) return json({ results: pool.slice(0, 2) });
+      if (u.pathname.includes("/search/")) return json({ results: [{ id: 9, title: "Legacy Pick", release_date: "2020-01-01", genre_ids: [35], original_language: "en", poster_path: null }] });
+      if (u.pathname.endsWith("/watch/providers")) return json({ results: {} });
+      throw new Error(`Unexpected network call ${url}`);
+    },
+  });
+  const response = await h.load("src/app/api/recommend/route.ts").POST(new Request("http://test.invalid", { method: "POST", body: JSON.stringify({ mode: "self", selfText: "something warm and funny", country: "United Kingdom", recommendationCount: 1, responseDetail: "core" }) }));
+  const result = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(result));
+  assert.equal(result.title, "Legacy Pick");
+  assert.equal(intentCalls, 1);
+  assert.equal(result._trust.diagnostics.retrieval.used, false);
+  assert.equal(result._trust.diagnostics.retrieval.fallbackReason, "thin candidate pool");
 });

@@ -10,13 +10,14 @@ import {
   DEFAULT_OPENAI_MODEL,
 } from "@/lib/llm";
 import { extractIntent } from "@/lib/intent";
-import { enrichRecommendation, verifyFamilyRating } from "@/lib/metadata";
+import { enrichRecommendation, verifyFamilyRating, type TmdbKnownTitle } from "@/lib/metadata";
+import { bindToCandidates, candidatePoolPromptBlock, MIN_RETRIEVAL_CANDIDATES, retrievalFirstEnabled, retrieveCandidates } from "@/lib/candidate-retrieval";
 import { explicitConstraintRejections, wantsAnimation } from "@/lib/explicit-constraints";
 import { buildCompactRetryPrompt, buildRecommendationPrompt } from "@/lib/prompt";
 import { activeHardAvoidanceKeys, applyTrustFilter, relatedTitleUnsafe, safeFallback, TrustRejection } from "@/lib/recommendation-trust";
 import { buildIntentContractPrompt, localIntentContract, normalizeIntentContract } from "@/lib/intent-contract";
 import { matchesAvoidedLanguageRequest, matchesLanguageRequest, wantsSpecificLanguage, wantsToAvoidLanguage } from "@/lib/language-lane";
-import { countryCodeMap, isPlotIdentificationRequest, normalizeRecommendRequest, requestText } from "@/lib/recommendation-utils";
+import { countryCodeMap, isOnUserPlatforms, isPlotIdentificationRequest, normalizeRecommendRequest, requestText } from "@/lib/recommendation-utils";
 import { isPreviewCountry } from "@/lib/launch-scope";
 import { callerIp, checkRateLimit } from "@/lib/rate-limit";
 import { getProfileRecentTitles } from "@/lib/anonymous-profile-store";
@@ -929,12 +930,13 @@ async function enrichWithinBudget(
   country: string,
   platforms: string[],
   budgetMs: number,
+  known?: TmdbKnownTitle,
 ): Promise<Recommendation> {
   if (budgetMs <= 0) return unverifiedPick(pick, country);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      enrichRecommendation(pick, country, platforms),
+      enrichRecommendation(pick, country, platforms, known),
       new Promise<Recommendation>((resolve) => {
         timer = setTimeout(() => resolve(unverifiedPick(pick, country)), budgetMs);
       }),
@@ -952,11 +954,12 @@ async function enrichBatch(
   platforms: string[],
   timings?: RecommendationTimings,
   deadlineAt?: number,
+  knownFor?: (pick: RawRecommendation) => TmdbKnownTitle | undefined,
 ): Promise<Recommendation[]> {
   const started = Date.now();
   const budgetMs = verificationBudgetMs(deadlineAt);
   const recommendations = await Promise.all(
-    batch.map((pick) => enrichWithinBudget(pick, country, platforms, budgetMs)),
+    batch.map((pick) => enrichWithinBudget(pick, country, platforms, budgetMs, knownFor?.(pick))),
   );
   if (timings) timings.verificationMs += Date.now() - started;
   return recommendations;
@@ -1150,6 +1153,108 @@ function plotIdentificationDeclineResponse(country: string): Recommendation {
   };
 }
 
+type RetrievalFirstOutcome =
+  | {
+      handled: true;
+      intentContract: IntentContract;
+      input: RecommendRequest;
+      prompt: string;
+      picks: Recommendation[];
+      rejections: TrustRejection[];
+      displayState: RecommendationDisplayState;
+      candidateCount: number;
+    }
+  | { handled: false; intentContract: IntentContract; input: RecommendRequest; candidateCount: number; reason: string };
+
+// Retrieval-first prototype (FUN_RETRIEVAL_FIRST=1): TMDB discover supplies real, region-available
+// titles first and the model only chooses among them. Returns handled:false (with the resolved
+// intent contract, so the legacy path does not classify intent twice) whenever the pool is too
+// thin or nothing in it survives the existing trust gates.
+async function retrievalFirstBatch(
+  baseInput: RecommendRequest,
+  country: string,
+  trace: ProviderTrace[],
+  profileTitles: Promise<string[]>,
+  count: number,
+  deadlineAt: number,
+  timings: RecommendationTimings,
+  emitStage: (stage: string) => void,
+): Promise<RetrievalFirstOutcome> {
+  const intentStarted = Date.now();
+  const [contract, titles] = await Promise.all([resolveIntentContract(baseInput, trace), profileTitles]);
+  let input = applyIntentExclusions(mergeServerProfileTitles(baseInput, titles), contract);
+  timings.intentMs += Date.now() - intentStarted;
+  emitStage("checking-fit");
+
+  const retrievalStarted = Date.now();
+  const retrieval = await retrieveCandidates(input, contract, country);
+  trace.push({
+    provider: `Retrieval TMDB (${retrieval.candidates.length} candidates, ${retrieval.queries.length} queries)`,
+    durationMs: Date.now() - retrievalStarted,
+    ok: true,
+    promptChars: 0,
+    count: retrieval.candidates.length,
+  });
+  timings.verificationMs += Date.now() - retrievalStarted;
+  const candidateCount = retrieval.candidates.length;
+  if (candidateCount < MIN_RETRIEVAL_CANDIDATES) {
+    return { handled: false, intentContract: contract, input, candidateCount, reason: "thin candidate pool" };
+  }
+
+  const requestCount = Math.max(candidateRequestCount(count, contract), Math.min(count + 1, 5));
+  const prompt = buildRecommendationPrompt(input, { intentContract: contract, count: requestCount }) + candidatePoolPromptBlock(retrieval.candidates);
+  const recommendationStarted = Date.now();
+  const raw = await getRecommendations(input, prompt, trace, contract, deadlineAt);
+  timings.recommendationMs += Date.now() - recommendationStarted;
+
+  const rejections: TrustRejection[] = [];
+  const normalized = normalizeConfidenceScale(filterFalsePositiveRecommendations(input, raw));
+  const { bound, rejected } = bindToCandidates(normalized, retrieval.candidates);
+  rejections.push(...rejected);
+  const trusted = applyTrustFilter(input, bound.map((item) => item.pick), contract);
+  rejections.push(...trusted.rejected);
+  if (trusted.accepted.length === 0) {
+    return { handled: false, intentContract: contract, input, candidateCount, reason: "no pooled pick survived trust gates" };
+  }
+
+  const knownByTitle = new Map(bound.map((item) => [item.pick.title, item.candidate]));
+  const ranked = rankAcceptedBatch(trusted.accepted, contract, input);
+  emitStage("verifying");
+  const enriched = await enrichBatch(
+    ranked.slice(0, Math.max(verificationCandidateCount(input, contract, count, requestCount), count)),
+    country,
+    input.platforms ?? [],
+    timings,
+    deadlineAt,
+    (pick) => knownByTitle.get(pick.title),
+  );
+
+  const qualified: Recommendation[] = [];
+  for (const rec of enriched) {
+    const reasons = candidateRejectionReasons(input, rec, contract, input.platformFilter === "mine")
+      .filter((reason) => reason !== "family rating not verified");
+    if (input.platformFilter === "mine" && !isOnUserPlatforms(rec.whereToWatch.providers ?? [], input.platforms ?? [])) {
+      reasons.push("subscription: not on the viewer's services");
+    }
+    if (reasons.length) rejections.push({ title: rec.title, reasons });
+    else qualified.push(rec);
+  }
+  if (qualified.length === 0) {
+    return { handled: false, intentContract: contract, input: { ...input }, candidateCount, reason: "no pooled pick qualified after enrichment" };
+  }
+
+  return {
+    handled: true,
+    intentContract: contract,
+    input,
+    prompt,
+    picks: qualified.slice(0, count),
+    rejections,
+    displayState: input.platformFilter === "mine" ? "verified" : "unverified",
+    candidateCount,
+  };
+}
+
 export async function POST(req: Request) {
   try {
     const requestStarted = Date.now();
@@ -1268,8 +1373,30 @@ export async function POST(req: Request) {
     let displayState: RecommendationDisplayState;
     let trustRejections: TrustRejection[];
     let fallbackUsed = false;
+    let retrievalDiagnostics: { used: boolean; candidateCount: number; fallbackReason?: string } | undefined;
 
-    if (subscriptionOnly) {
+    const retrieval = retrievalFirstEnabled()
+      ? await retrievalFirstBatch(input, country, providerTrace, serverProfileTitlesPromise, count, deadlineAt, timings, emitStage)
+      : null;
+    if (retrieval) {
+      input = retrieval.input;
+      retrievalDiagnostics = {
+        used: retrieval.handled,
+        candidateCount: retrieval.candidateCount,
+        fallbackReason: retrieval.handled ? undefined : retrieval.reason,
+      };
+      // Fall back to the legacy pipeline with the already-resolved contract, so intent is never
+      // classified twice for one request.
+      if (!retrieval.handled) input = { ...input, precomputedIntentContract: retrieval.intentContract };
+    }
+
+    if (retrieval?.handled) {
+      intentContract = retrieval.intentContract;
+      prompt = retrieval.prompt;
+      enrichedBatch = retrieval.picks;
+      displayState = retrieval.displayState;
+      trustRejections = retrieval.rejections;
+    } else if (subscriptionOnly) {
       // Subscription chain has multiple sequential LLM steps — keep intent sequential
       // to avoid extra concurrent Anthropic calls that push total time past limits.
       const intentStarted = Date.now();
@@ -1668,6 +1795,7 @@ export async function POST(req: Request) {
     const successfulProvider = providerTrace.find((item) =>
       item.ok &&
       !item.provider.startsWith("Intent ") &&
+      !item.provider.startsWith("Retrieval ") &&
       !item.provider.startsWith("parallel-batch discarded"),
     );
     const source = successfulProvider?.provider === "local fallback" ? "local-fallback" : fallbackUsed ? "fallback" : "llm";
@@ -1715,8 +1843,10 @@ export async function POST(req: Request) {
           timings,
           retryCount: Math.max(0, providerTrace.filter((item) =>
             !item.provider.startsWith("Intent ") &&
+            !item.provider.startsWith("Retrieval ") &&
             !item.provider.startsWith("parallel-batch discarded"),
           ).length - 1),
+          ...(retrievalDiagnostics ? { retrieval: retrievalDiagnostics } : {}),
         },
         ...(process.env.NODE_ENV !== "production" || process.env.FUN_DEBUG_TRACES === "1" ? { providerTrace } : {}),
       },

@@ -23,6 +23,16 @@ type TmdbMovie = {
   genre_ids?: number[];
 };
 
+// A title already identified on TMDB (e.g. from discover), so enrichment can skip the search.
+export type TmdbKnownTitle = {
+  id: number;
+  mediaType: "movie" | "tv";
+  posterPath: string | null;
+  genreIds: number[];
+  originalLanguage?: string;
+  originCountry?: string[];
+};
+
 type TmdbProvider = {
   provider_id: number;
   provider_name: string;
@@ -72,7 +82,7 @@ async function omdbFetch(title: string, year: string): Promise<OmdbResponse | nu
 // Next's existing one-hour data cache remains the only cache of completed metadata.
 const pendingTmdb = new Map<string, Promise<unknown>>();
 
-async function tmdbFetch<T>(path: string): Promise<T | null> {
+export async function tmdbFetch<T>(path: string): Promise<T | null> {
   if (process.env.FUN_DISABLE_METADATA_REUSE === "1") return tmdbFetchOnce<T>(path);
   const pending = pendingTmdb.get(path);
   if (pending) return pending as Promise<T | null>;
@@ -311,13 +321,24 @@ export async function enrichRecommendation(
   raw: RawRecommendation,
   country: string,
   platforms: string[],
+  known?: TmdbKnownTitle,
 ): Promise<Recommendation> {
   const localAvailability = checkAvailability(raw.title, raw.year, country);
   const hiddenRaw = cleanHiddenTitles(raw.hiddenTitles ?? [], raw.title);
   const altTitles = cleanAlternativeTitles(raw.alternatives ?? [], raw.title, hiddenRaw);
   const countryCode = toCountryCode(country);
 
-  const mainMovie = await tmdbSearch(raw.title, raw.year, raw.format);
+  const mainMovie: TmdbMovie | null = known
+    ? {
+        id: known.id,
+        matchedTitle: raw.title,
+        poster_path: known.posterPath,
+        media_type: known.mediaType,
+        original_language: known.originalLanguage,
+        origin_country: known.originCountry,
+        genre_ids: known.genreIds,
+      }
+    : await tmdbSearch(raw.title, raw.year, raw.format);
 
   // Catalogue availability already takes precedence below. Avoid fetching provider data that
   // would be discarded; still fetch title/genre/language metadata for the existing trust checks.
