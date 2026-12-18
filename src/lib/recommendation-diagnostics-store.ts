@@ -32,6 +32,7 @@ export type RecommendationDiagnosticsEvent = {
   rejectionCount: number;
   outcome?: "success" | "no-match";
   rejectionReasons?: Record<string, number>;
+  retrieval?: { used: boolean; candidateCount: number; fallbackReason?: string };
 };
 
 // Fixed categories only: never copy provider output, raw prompts or candidate titles.

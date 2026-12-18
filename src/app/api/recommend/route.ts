@@ -324,7 +324,7 @@ function buildDiagnosticsEvent(input: RecommendRequest, payload: Record<string, 
     rejections: unknown[];
     displayState: string;
     fallbackUsed: boolean;
-    diagnostics: { runId: string; source: string; degraded: boolean; degradeReason?: string; timings: Record<string, number>; retryCount: number };
+    diagnostics: { runId: string; source: string; degraded: boolean; degradeReason?: string; timings: Record<string, number>; retryCount: number; retrieval?: { used: boolean; candidateCount: number; fallbackReason?: string } };
   };
   return {
     schemaVersion: 1 as const,
@@ -347,6 +347,7 @@ function buildDiagnosticsEvent(input: RecommendRequest, payload: Record<string, 
     timings: trust.diagnostics.timings,
     retryCount: trust.diagnostics.retryCount,
     rejectionCount: trust.rejections.length,
+    ...(trust.diagnostics.retrieval ? { retrieval: trust.diagnostics.retrieval } : {}),
     outcome: "success" as const,
   };
 }
@@ -1819,7 +1820,13 @@ export async function POST(req: Request) {
     console.log(
       `[FUN recommend] runId=${runId} count=${count} responseDetail=${input.responseDetail ?? "full"} ` +
       `title=${JSON.stringify(firstPick.title)} batch=${JSON.stringify(enrichedBatch.map((r) => r.title))} ` +
-      `source=${source} degraded=${degradeReason ?? "false"} totalMs=${timings.totalMs}`,
+      `source=${source} degraded=${degradeReason ?? "false"} totalMs=${timings.totalMs}` +
+      (retrievalDiagnostics
+        ? ` retrieval=${retrievalDiagnostics.used ? "used" : `fallback:${JSON.stringify(retrievalDiagnostics.fallbackReason)}`} ` +
+          `pool=${retrievalDiagnostics.candidateCount} platformFilter=${input.platformFilter ?? "any"} ` +
+          `intent=${intentContract.primary}/${intentContract.format}/${intentContract.language} ` +
+          `timings=${JSON.stringify(timings)} rejected=${JSON.stringify(trustRejections.map((r) => r.reasons[0]).slice(0, 6))}`
+        : ""),
     );
 
     return {
